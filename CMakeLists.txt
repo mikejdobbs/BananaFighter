@@ -243,10 +243,17 @@ if(SDL3_FOUND)
     client/network.c
     client/render.c
     client/settings.c
+    third_party/stb_vorbis.c
     ${CLIENT_HEADERS}
     ${SHARED_HEADERS})
   target_include_directories(client PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} client)
   target_compile_options(client PRIVATE ${WARNINGS})
+  # stb_vorbis is third-party; keep its warnings out of our -Wall build
+  if(MSVC)
+    set_source_files_properties(third_party/stb_vorbis.c PROPERTIES COMPILE_OPTIONS /w)
+  else()
+    set_source_files_properties(third_party/stb_vorbis.c PROPERTIES COMPILE_OPTIONS -w)
+  endif()
   target_link_libraries(client PRIVATE SDL3::SDL3 fighter_server)
   if(UNIX AND NOT APPLE)
     target_link_libraries(client PRIVATE m)

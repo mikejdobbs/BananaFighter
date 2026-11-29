@@ -1,17 +1,21 @@
 /*
  * audio.c
  * Audio system:
- * - Load WAV sounds (SFX mono / music stereo, 16-bit @ AUDIO_RATE) and convert if needed
+ * - Load SFX as WAV (mono) and music as OGG Vorbis (stereo); convert to S16 @ AUDIO_RATE
  * - Stereo voice mixer: music is stereo, SFX are centered mono
  * - Music selection, snapshot-driven effects, and per-frame pumping
  */
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "client.h"
 #include "server/embed.h"
 
-/* Basenames for sound assets in sounds/ (without .wav) */
+#define STB_VORBIS_HEADER_ONLY
+#include "third_party/stb_vorbis.c"
+
+/* Basenames for sound assets in sounds/ (SFX .wav / music .ogg) */
 static const char *sndfile[SN_COUNT] = {
     "swing1",      "swing2",      "swing3",     "hit1",    "hit2",
     "hit3",        "block",       "shot",       "jump",    "land",
@@ -51,8 +55,66 @@ static int intro_pending;              /* waiting for the audio device to open *
 static int intro_vox = -1;             /* voice playing SN_FIGHT, or -1 */
 float mastervol = 1.0f;                /* Mute switch (0 or 1); M key toggles */
 
-/* Load a WAV by name; convert to S16 @ AUDIO_RATE. Keep stereo for music, mono for SFX. */
-static int load_snd(int i)
+/* Convert loaded PCM to S16 @ AUDIO_RATE; frees *buf with freefn on replace or failure. */
+static int convert_snd(SDL_AudioSpec *spec, Uint8 **buf, Uint32 *len, int ch,
+                       void (*freefn)(void *))
+{
+    SDL_AudioSpec want = { SDL_AUDIO_S16, ch, AUDIO_RATE };
+    if (spec->format == want.format && spec->channels == want.channels &&
+        spec->freq == AUDIO_RATE)
+        return 1;
+    Uint8 *cv;
+    int cl;
+    if (!SDL_ConvertAudioSamples(spec, *buf, (int)*len, &want, &cv, &cl)) {
+        freefn(*buf);
+        *buf = NULL;
+        return 0;
+    }
+    freefn(*buf);
+    *buf = cv;
+    *len = (Uint32)cl;
+    return 1;
+}
+
+/* Load music as OGG Vorbis (decoded to interleaved S16). */
+static int load_ogg(int i)
+{
+    char path[512];
+    const char *base = SDL_GetBasePath();
+    int channels = 0, rate = 0;
+    short *pcm = NULL;
+    int frames;
+
+    snprintf(path, sizeof path, "%ssounds/%s.ogg", base ? base : "", sndfile[i]);
+    frames = stb_vorbis_decode_filename(path, &channels, &rate, &pcm);
+    if (frames < 0 || !pcm) {
+        snprintf(path, sizeof path, "sounds/%s.ogg", sndfile[i]);
+        frames = stb_vorbis_decode_filename(path, &channels, &rate, &pcm);
+        if (frames < 0 || !pcm) return 0;
+    }
+
+    SDL_AudioSpec spec = { SDL_AUDIO_S16, channels, rate };
+    Uint8 *buf = (Uint8 *)pcm;
+    Uint32 len = (Uint32)frames * (Uint32)channels * 2u;
+    int ch = 2; /* music always stereo after convert */
+    if (!convert_snd(&spec, &buf, &len, ch, free))
+        return 0;
+    /* Own with SDL_malloc so all snd[].pcm use the same allocator. */
+    if (buf == (Uint8 *)pcm) {
+        Uint8 *owned = (Uint8 *)SDL_malloc(len);
+        if (!owned) { free(pcm); return 0; }
+        SDL_memcpy(owned, buf, len);
+        free(pcm);
+        buf = owned;
+    }
+    snd[i].pcm = (Sint16 *)buf;
+    snd[i].ch = ch;
+    snd[i].n = len / (Uint32)(2 * ch);
+    return 1;
+}
+
+/* Load SFX as WAV; convert to mono S16 @ AUDIO_RATE. */
+static int load_wav(int i)
 {
     char path[512];
     const char *base = SDL_GetBasePath();
@@ -64,30 +126,21 @@ static int load_snd(int i)
         snprintf(path, sizeof path, "sounds/%s.wav", sndfile[i]);
         if (!SDL_LoadWAV(path, &spec, &buf, &len)) return 0;
     }
-    int music = (i >= SN_MUSIC_MENU);
-    int ch = music ? (spec.channels >= 2 ? 2 : 2) : 1;
-    /* Mono music WAVs (legacy) are upmixed to stereo; stereo SFX downmix to mono. */
-    if (!music && spec.channels > 1)
-        ch = 1;
-    if (music && spec.channels < 2)
-        ch = 2;
-    SDL_AudioSpec want = { SDL_AUDIO_S16, ch, AUDIO_RATE };
-    if (spec.format != want.format || spec.channels != want.channels || spec.freq != AUDIO_RATE) {
-        Uint8 *cv;
-        int cl;
-        if (!SDL_ConvertAudioSamples(&spec, buf, (int)len,
-                                     &want, &cv, &cl)) {
-            SDL_free(buf);
-            return 0;
-        }
-        SDL_free(buf);
-        buf = cv;
-        len = (Uint32)cl;
-    }
+    int ch = 1;
+    if (!convert_snd(&spec, &buf, &len, ch, SDL_free))
+        return 0;
     snd[i].pcm = (Sint16 *)buf;
     snd[i].ch = ch;
-    snd[i].n = len / (Uint32)(2 * ch); /* frames */
+    snd[i].n = len / (Uint32)(2 * ch);
     return 1;
+}
+
+/* Load one sound slot: music = OGG, SFX = WAV. */
+static int load_snd(int i)
+{
+    if (i >= SN_MUSIC_MENU)
+        return load_ogg(i);
+    return load_wav(i);
 }
 
 /* Open + resume off the main thread so iOS AVAudioSession activate does not

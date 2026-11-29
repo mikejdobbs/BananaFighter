@@ -4,15 +4,34 @@
     python3 make_sounds.py
     python3 make_sounds.py music
 
-SFX are mono 16-bit WAVs at 44100 Hz. Music is stereo 16-bit at 44100 Hz. Names match the
-sndfile[] table in client/audio.c. Tweak the recipes and rerun to change the sound.
+SFX are mono 16-bit WAVs at 44100 Hz. Music is stereo OGG Vorbis at 44100 Hz (via ffmpeg).
+Names match the sndfile[] table in client/audio.c. Tweak the recipes and rerun to change
+the sound. Requires ffmpeg on PATH for music.
 """
-import os, sys, wave
+import os, shutil, subprocess, sys, tempfile, wave
 import numpy as np
 
 RATE = 44100
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sounds')
 rng = np.random.default_rng(7)
+# Vorbis quality ~4 ≈ 96–128 kbps stereo; good for game music / deployment size.
+OGG_QUALITY = '4'
+_ogg_encoder = None  # cached: 'libvorbis' or 'vorbis'
+
+
+def _ffmpeg_ogg_cmd(tmp_path, ogg_path):
+    """Build ffmpeg argv; prefer libvorbis, else native vorbis + -strict experimental."""
+    global _ogg_encoder
+    if _ogg_encoder is None:
+        enc = subprocess.run(
+            ['ffmpeg', '-hide_banner', '-encoders'],
+            check=True, capture_output=True, text=True).stdout
+        _ogg_encoder = 'libvorbis' if 'libvorbis' in enc else 'vorbis'
+    cmd = ['ffmpeg', '-y', '-i', tmp_path, '-c:a', _ogg_encoder, '-q:a', OGG_QUALITY]
+    if _ogg_encoder == 'vorbis':
+        cmd += ['-strict', 'experimental']
+    cmd.append(ogg_path)
+    return cmd
 
 def tt(d):
     return np.arange(int(RATE * d)) / RATE
@@ -92,7 +111,9 @@ def save(name, x):
         w.writeframes(pcm.tobytes())
 
 def save_music(name, L, R):
-    """Write a stereo music WAV (interleaved L/R)."""
+    """Write stereo music as OGG Vorbis via ffmpeg (intermediate WAV deleted)."""
+    if not shutil.which('ffmpeg'):
+        raise SystemExit('ffmpeg not found on PATH (required to encode music OGG)')
     os.makedirs(OUT, exist_ok=True)
     L = np.asarray(L, dtype=np.float64)
     R = np.asarray(R, dtype=np.float64)
@@ -101,11 +122,23 @@ def save_music(name, L, R):
     interleaved[0::2] = L[:n]
     interleaved[1::2] = R[:n]
     pcm = (np.clip(interleaved, -1, 1) * 32767).astype('<i2')
-    with wave.open(os.path.join(OUT, name + '.wav'), 'wb') as w:
-        w.setnchannels(2)
-        w.setsampwidth(2)
-        w.setframerate(RATE)
-        w.writeframes(pcm.tobytes())
+    ogg_path = os.path.join(OUT, name + '.ogg')
+    with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        with wave.open(tmp_path, 'wb') as w:
+            w.setnchannels(2)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(pcm.tobytes())
+        subprocess.run(
+            _ffmpeg_ogg_cmd(tmp_path, ogg_path),
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 def hz(m):
     return 440.0 * 2 ** ((m - 69) / 12.0)
@@ -1070,8 +1103,6 @@ def main():
             print(f'rendering music_fight_{name}…')
             L, R = music_fight_from(FIGHT_RECIPES[name])
             save_music(f'music_fight_{name}', L, R)
-            if name == 'stadium':
-                save_music('music_fight', L, R)
     print('wrote', sorted(os.listdir(OUT)))
 
 

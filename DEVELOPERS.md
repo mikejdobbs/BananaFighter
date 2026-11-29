@@ -24,7 +24,7 @@ server/
   net.c                  TCP lobby protocol, UDP input/snapshots, accept
   ai.h                   bot AI plugins (rusher, zoner, turtle)
 client/                  SDL3 client (main, audio, input, network, render)
-sprites/, sounds/        client assets (PNG sprite sheets; WAV)
+sprites/, sounds/        client assets (PNG sprite sheets; SFX WAV / music OGG)
 make_sprites.py          rebuild all (or selected) sprite sheets
 make_sounds.py           regenerate sound assets
 make_macos.sh            Release .app → versioned DMG under dist/
@@ -178,7 +178,7 @@ frames from `tools/refs/<name>_style_a_frames/`; the others are drawn procedural
 each fighter sheet (row `ROW_SHOT`). `misc` regenerates `fx.png`. `bg` rebuilds the stadium and every
 character home stage.
 
-Sounds: `python3 make_sounds.py` writes under `sounds/` (SFX mono / music stereo, 44.1 kHz).
+Sounds: `python3 make_sounds.py` writes under `sounds/` (SFX mono WAV / music stereo OGG, 44.1 kHz; music encoding needs `ffmpeg`).
 
 ## How it works
 
