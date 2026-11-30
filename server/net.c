@@ -1,5 +1,8 @@
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <sodium.h>
 #include "server.h"
 
 void server_set_session_password(const char *password)
@@ -24,37 +27,80 @@ static int lobby_line_cb(void *ctx, char *line)
     return 0;
 }
 
+/* Append formatted text; returns 0, or -1 if the buffer would overflow. */
+static int lobby_append(char *buf, size_t cap, int *len, const char *fmt, ...)
+{
+    if (*len < 0 || (size_t)*len >= cap)
+        return -1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *len, cap - (size_t)*len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - (size_t)*len)
+        return -1;
+    *len += n;
+    return 0;
+}
+
 static void send_lobby_banner(int i)
 {
     Player *player = &players[i];
     char message_buffer[256];
-    int message_length =
-        snprintf(message_buffer, sizeof message_buffer, "Y %d", i);
+    int message_length = 0;
+
+    if (lobby_append(message_buffer, sizeof message_buffer, &message_length,
+                     "Y %d", i) != 0) {
+        drop(i);
+        return;
+    }
     for (int character_index = 0; character_index < NCHARS; character_index++)
-        message_length += snprintf(message_buffer + message_length,
-                                   sizeof message_buffer - message_length,
-                                   " %s", chars[character_index].name);
-    message_buffer[message_length++] = '\n';
+        if (lobby_append(message_buffer, sizeof message_buffer, &message_length,
+                         " %s", chars[character_index].name) != 0) {
+            drop(i);
+            return;
+        }
+    if (lobby_append(message_buffer, sizeof message_buffer, &message_length,
+                     "\n") != 0) {
+        drop(i);
+        return;
+    }
     if (tcp_send_line_enc(player->fd, &player->crypto, message_buffer,
                           message_length) != 0) {
         drop(i);
         return;
     }
 
-    message_length = snprintf(message_buffer, sizeof message_buffer, "A");
+    message_length = 0;
+    if (lobby_append(message_buffer, sizeof message_buffer, &message_length,
+                     "A") != 0) {
+        drop(i);
+        return;
+    }
     for (int ai_index = 0; ai_index < NAIS; ai_index++)
-        message_length += snprintf(message_buffer + message_length,
-                                   sizeof message_buffer - message_length,
-                                   " %s", ais[ai_index].name);
-    message_buffer[message_length++] = '\n';
+        if (lobby_append(message_buffer, sizeof message_buffer, &message_length,
+                         " %s", ais[ai_index].name) != 0) {
+            drop(i);
+            return;
+        }
+    if (lobby_append(message_buffer, sizeof message_buffer, &message_length,
+                     "\n") != 0) {
+        drop(i);
+        return;
+    }
     if (tcp_send_line_enc(player->fd, &player->crypto, message_buffer,
                           message_length) != 0) {
         drop(i);
         return;
     }
 
-    message_length = snprintf(message_buffer, sizeof message_buffer,
-                              "U %" PRIx64 "\n", (uint64_t)player->token);
+    message_length =
+        snprintf(message_buffer, sizeof message_buffer, "U %" PRIx64 "\n",
+                 (uint64_t)player->token);
+    if (message_length < 0 ||
+        (size_t)message_length >= sizeof message_buffer) {
+        drop(i);
+        return;
+    }
     if (tcp_send_line_enc(player->fd, &player->crypto, message_buffer,
                           message_length) != 0) {
         drop(i);
@@ -343,11 +389,17 @@ void read_client_in_lobby(int i) {
  */
 
 void read_udp(void) {
+    /* Cap orphan full-slot decrypt scans so a UDP flood cannot burn CPU. */
+    int orphan_scans = 0;
+    const int max_orphan_scans = 32;
+
     for (int packets_processed = 0;
          packets_processed < MAX_UDP_PACKETS_PER_CALL; packets_processed++) {
 
-        unsigned char wire[UDP_PKT_MAX + 64];
+        /* Recv only as much ciphertext as can decrypt into packet[]. */
         char packet[UDP_PKT_MAX + 1];
+        unsigned char wire[UDP_PKT_MAX + 1 + crypto_secretbox_NONCEBYTES +
+                           crypto_secretbox_MACBYTES];
         struct sockaddr_in sender_addr;
         bf_socklen_t sender_addr_len = sizeof sender_addr;
 
@@ -359,20 +411,44 @@ void read_udp(void) {
         if (bytes_received < 0)
             return;
 
-        /* Decrypt against each live human until one opens (slot in plaintext). */
         int player_slot = -1;
         size_t plain_len = 0;
         Player *player = NULL;
 
+        /* Prefer the player already bound to this source (one decrypt). */
         for (int try = 0; try < MAX_PLAYERS; try++) {
-            if (players[try].fd == BF_INVALID_SOCKET || !players[try].crypto_ready)
+            Player *cand = &players[try];
+            if (cand->fd == BF_INVALID_SOCKET || !cand->crypto_ready || !cand->udp_ok)
                 continue;
-            if (crypto_session_udp_open(&players[try].crypto, wire,
-                                        (size_t)bytes_received, packet,
-                                        sizeof packet, &plain_len) != 0)
+            if (cand->udp_addr.sin_addr.s_addr != sender_addr.sin_addr.s_addr ||
+                cand->udp_addr.sin_port != sender_addr.sin_port)
                 continue;
-            player = &players[try];
+            if (crypto_session_udp_open(&cand->crypto, wire, (size_t)bytes_received,
+                                        packet, sizeof packet, &plain_len) != 0)
+                continue;
+            player = cand;
             break;
+        }
+
+        /* First bind / hello from a new address: try remaining sessions. */
+        if (!player) {
+            if (++orphan_scans > max_orphan_scans)
+                continue; /* drop under flood; keep serving known peers */
+            for (int try = 0; try < MAX_PLAYERS; try++) {
+                Player *cand = &players[try];
+                if (cand->fd == BF_INVALID_SOCKET || !cand->crypto_ready)
+                    continue;
+                if (cand->udp_ok &&
+                    cand->udp_addr.sin_addr.s_addr == sender_addr.sin_addr.s_addr &&
+                    cand->udp_addr.sin_port == sender_addr.sin_port)
+                    continue; /* already failed in the prefer pass */
+                if (crypto_session_udp_open(&cand->crypto, wire,
+                                            (size_t)bytes_received, packet,
+                                            sizeof packet, &plain_len) != 0)
+                    continue;
+                player = cand;
+                break;
+            }
         }
         if (!player)
             continue;
@@ -396,10 +472,18 @@ void read_udp(void) {
             packet_token != (uint64_t)player->token)
             continue; /* unknown or forged */
 
-        /* Authenticated: remember where to send this player's UDP updates.
-         * Updating every time follows NAT address/port rebinding. */
-        player->udp_addr = sender_addr;
-        player->udp_ok = 1;
+        /* Bind / rebind only on first packet or explicit H (NAT hello).
+           Input packets from a new IP cannot steal the return path. */
+        int same_addr =
+            player->udp_ok &&
+            player->udp_addr.sin_addr.s_addr == sender_addr.sin_addr.s_addr &&
+            player->udp_addr.sin_port == sender_addr.sin_port;
+        if (!player->udp_ok || packet_type == 'H') {
+            player->udp_addr = sender_addr;
+            player->udp_ok = 1;
+        } else if (!same_addr) {
+            continue;
+        }
         player->last_udp_ms = now_ms();
 
         /* Only input packets during active play, from players in the match,

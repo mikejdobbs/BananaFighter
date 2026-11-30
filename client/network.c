@@ -57,13 +57,23 @@ static void udp_hello(void);
 static int pump_tcp(void);
 static long long now_ms(void);
 
+#define TCP_SEND_WAIT_MS 2000
+
 static int tcp_send_all(bf_socket_t fd, const void *buf, size_t len)
 {
     const unsigned char *p = buf;
+    long long deadline = now_ms() + TCP_SEND_WAIT_MS;
     while (len > 0) {
         bf_ssize_t r = send(fd, (const char *)p, (int)len, 0);
-        if (r < 0 && bf_wouldblock())
+        if (r < 0 && bf_wouldblock()) {
+            if (now_ms() >= deadline)
+                return -1;
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr = bf_poll(&pfd, 1, 50);
+            if (pr < 0 && !bf_wouldblock())
+                return -1;
             continue;
+        }
         if (r <= 0)
             return -1;
         p += (size_t)r;

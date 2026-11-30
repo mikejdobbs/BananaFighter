@@ -90,13 +90,24 @@ int crypto_session_finish_handshake(CryptoSession *s, const char *k_line)
     return 0;
 }
 
+/* Cap how long a stalled non-blocking peer can burn the sender. */
+#define TCP_SEND_WAIT_MS 2000
+
 static int tcp_send_all(bf_socket_t fd, const void *buf, size_t len)
 {
     const unsigned char *p = buf;
+    long long deadline = bf_now_ms() + TCP_SEND_WAIT_MS;
     while (len > 0) {
         bf_ssize_t r = send(fd, (const char *)p, (int)len, 0);
-        if (r < 0 && bf_wouldblock())
+        if (r < 0 && bf_wouldblock()) {
+            if (bf_now_ms() >= deadline)
+                return -1;
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            int pr = bf_poll(&pfd, 1, 50);
+            if (pr < 0 && !bf_wouldblock())
+                return -1;
             continue;
+        }
         if (r <= 0)
             return -1;
         p += (size_t)r;
@@ -263,19 +274,21 @@ int crypto_session_udp_open(const CryptoSession *s, const void *packet,
     if (packet_len <
         crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES)
         return -1;
+    if (plain_cap == 0)
+        return -1;
 
     const unsigned char *p = packet;
     const unsigned char *nonce = p;
     const unsigned char *boxed = p + crypto_secretbox_NONCEBYTES;
     size_t boxed_len = packet_len - crypto_secretbox_NONCEBYTES;
-    unsigned long long mlen;
+    size_t mlen = boxed_len - crypto_secretbox_MACBYTES;
+    /* Reject before decrypt so open_easy cannot write past plain_cap. */
+    if (mlen >= plain_cap)
+        return -1;
     if (crypto_secretbox_open_easy((unsigned char *)plain, boxed, boxed_len,
                                    nonce, s->key) != 0)
         return -1;
-    mlen = boxed_len - crypto_secretbox_MACBYTES;
-    if (mlen >= plain_cap)
-        return -1;
     plain[mlen] = '\0';
-    *plain_len = (size_t)mlen;
+    *plain_len = mlen;
     return 0;
 }
